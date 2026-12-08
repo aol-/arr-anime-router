@@ -1,0 +1,7 @@
+[Unit]
+Description=Sonarr & Radarr Anime Folder Periodic Sync
+
+[Service]
+Type=oneshot
+EnvironmentFile=/opt/arr-anime-router/arr-anime-router.env
+ExecStart=/usr/bin/python3 /opt/arr-anime-router/arr_anime_router.py --sync

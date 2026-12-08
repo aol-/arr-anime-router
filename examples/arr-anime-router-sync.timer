@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodic 5-minute sync for Arr Anime Folder Router
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target
