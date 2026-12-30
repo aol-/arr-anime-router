@@ -1,6 +1,6 @@
-# Arr Anime Router (`v1.0.0`)
+# Arr Anime Router (`v1.1.0`)
 
-Zero-dependency Python 3 webhook daemon and sync CLI that keeps Sonarr (`v4`) and Radarr (`v7`) anime libraries cleanly separated into dedicated anime root folders, tags, download categories, and uncapped English Dual-Audio quality profiles.
+Zero-dependency Python 3 webhook daemon, drift auditor, and sync CLI that keeps Sonarr (`v4`) and Radarr (`v7`) anime libraries cleanly separated into dedicated anime root folders, tags, download categories, and uncapped English Dual-Audio quality profiles.
 
 ## Why It Exists
 
@@ -8,6 +8,7 @@ Natively in Sonarr and Radarr, **Quality Profiles** define resolution limits, up
 
 `arr-anime-router` solves this automatically across UI adds, Seerr requests, and Plex Watchlist Sync:
 
+- **Read-Only Drift Audit (`--audit [--json] [--fail-on-drift]`):** Scans Sonarr and Radarr without mutating state (never creates tags or updates items) to detect `root_folder_drift`, `path_root_mismatch`, `missing_anime_tag`, `series_type_drift`, and `profile_drift`, rendering a human-readable dry-run diff table or structured JSON report.
 - **Webhook & Periodic Sync (`--serve` / `--sync`):** Listens on `POST /webhook/sonarr` (`OnSeriesAdd`) and `POST /webhook/radarr` (`OnMovieAdded`), plus supports periodic `--sync` reconciliation.
 - **Automatic Folder Routing:** Redirects any show or movie matching the `Anime` profile, `anime` tag, `anime` seriesType, or Japanese anime metadata (`originalLanguage=Japanese` + `Anime`/`Animation` genre) to `/Media/shows.anime` or `/Media/movies.anime` via `PUT ?moveFiles=true`.
 - **Dedicated Download Client Tagging:** Ensures the configured `anime` tag is applied so tagged SABnzbd/download client entries automatically route downloads to `anime-tv` / `anime-movies` download folders.
@@ -17,7 +18,15 @@ Natively in Sonarr and Radarr, **Quality Profiles** define resolution limits, up
 ## Usage
 
 ```bash
-# Dry-run one-shot audit across Sonarr & Radarr
+# Read-only root-folder & tag drift audit with dry-run diff table (or --json / --fail-on-drift)
+./arr_anime_router.py \
+  --sonarr-config-xml /path/to/sonarr/config.xml \
+  --sonarr-root /Media/shows.anime \
+  --radarr-config-xml /path/to/radarr/config.xml \
+  --radarr-root /Media/movies.anime \
+  --audit
+
+# Dry-run one-shot reconciliation across Sonarr & Radarr
 ./arr_anime_router.py \
   --sonarr-config-xml /path/to/sonarr/config.xml \
   --sonarr-root /Media/shows.anime \

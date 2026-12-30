@@ -29,8 +29,20 @@ from pathlib import Path
 from typing import Any
 
 
+VERSION = "1.1.0"
 DEFAULT_SONARR_URL = "http://127.0.0.1:8989/api/v3"
 DEFAULT_RADARR_URL = "http://127.0.0.1:7878/api/v3"
+
+
+def _env_int(name: str, default: int, min_val: int = 1) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val >= min_val else default
+    except ValueError:
+        return default
 
 
 def log(msg: str) -> None:
@@ -108,6 +120,11 @@ class ArrRoutingTarget:
     default_profile_id: int | None
     anime_tag_id: int
     auto_detect_japanese: bool = True
+    anime_tag_label: str = "anime"
+    anime_profile_name: str = "Anime"
+    profile_names: tuple[tuple[int, str], ...] = ()
+    tag_names: tuple[tuple[int, str], ...] = ()
+    config_warnings: tuple[str, ...] = ()
 
 
 def _norm_root(path: str) -> str:
@@ -141,6 +158,14 @@ def _rewrite_root_path(item: dict[str, Any], target_root: str) -> str | None:
     return f"{_norm_root(target_root)}/{leaf}"
 
 
+def _path_under_root(item_path: str, root_folder: str) -> bool:
+    p = _norm_root(item_path)
+    r = _norm_root(root_folder)
+    if not p or not r:
+        return True
+    return p == r or p.startswith(r + "/")
+
+
 def plan_series_update(
     series: dict[str, Any],
     cfg: ArrRoutingTarget,
@@ -160,12 +185,17 @@ def plan_series_update(
     updated = copy.deepcopy(series)
     changes: list[str] = []
 
-    if not in_anime_root:
+    cur_path = (series.get("path") or "").rstrip("/")
+    path_outside_root = bool(cur_path) and not _path_under_root(cur_path, cfg.root_folder)
+    if not in_anime_root or path_outside_root:
         new_path = _rewrite_root_path(series, cfg.root_folder)
         if new_path:
             updated["rootFolderPath"] = _norm_root(cfg.root_folder)
             updated["path"] = new_path
-            changes.append(f"rootFolder->{_norm_root(cfg.root_folder)}")
+            if not in_anime_root:
+                changes.append(f"rootFolder->{_norm_root(cfg.root_folder)}")
+            elif path_outside_root:
+                changes.append(f"path->{new_path}")
 
     if (series.get("seriesType") or "").lower() != "anime":
         updated["seriesType"] = "anime"
@@ -175,7 +205,8 @@ def plan_series_update(
     if cfg.anime_tag_id not in tags:
         tags.append(cfg.anime_tag_id)
         updated["tags"] = sorted(set(tags))
-        changes.append(f"add_tag={cfg.anime_tag_id}")
+        tag_desc = cfg.anime_tag_label if cfg.anime_tag_id < 0 else str(cfg.anime_tag_id)
+        changes.append(f"add_tag={tag_desc}")
 
     cur_qp = series.get("qualityProfileId")
     should_promote_qp = (
@@ -212,18 +243,24 @@ def plan_movie_update(
     updated = copy.deepcopy(movie)
     changes: list[str] = []
 
-    if not in_anime_root:
+    cur_path = (movie.get("path") or "").rstrip("/")
+    path_outside_root = bool(cur_path) and not _path_under_root(cur_path, cfg.root_folder)
+    if not in_anime_root or path_outside_root:
         new_path = _rewrite_root_path(movie, cfg.root_folder)
         if new_path:
             updated["rootFolderPath"] = _norm_root(cfg.root_folder)
             updated["path"] = new_path
-            changes.append(f"rootFolder->{_norm_root(cfg.root_folder)}")
+            if not in_anime_root:
+                changes.append(f"rootFolder->{_norm_root(cfg.root_folder)}")
+            elif path_outside_root:
+                changes.append(f"path->{new_path}")
 
     tags = list(updated.get("tags") or [])
     if cfg.anime_tag_id not in tags:
         tags.append(cfg.anime_tag_id)
         updated["tags"] = sorted(set(tags))
-        changes.append(f"add_tag={cfg.anime_tag_id}")
+        tag_desc = cfg.anime_tag_label if cfg.anime_tag_id < 0 else str(cfg.anime_tag_id)
+        changes.append(f"add_tag={tag_desc}")
 
     cur_qp = movie.get("qualityProfileId")
     should_promote_qp = (
@@ -242,6 +279,134 @@ def plan_movie_update(
     return (updated, changes) if changes else (None, [])
 
 
+def audit_item_drift(
+    app_label: str,
+    item: dict[str, Any],
+    cfg: ArrRoutingTarget,
+    *,
+    is_series: bool,
+    promote_all: bool = False,
+) -> dict[str, Any] | None:
+    """Inspect one Sonarr series or Radarr movie for root-folder, path, tag, type, or profile drift."""
+    plan_fn = plan_series_update if is_series else plan_movie_update
+    updated, changes = plan_fn(item, cfg, promote_all_in_anime_root=promote_all)
+
+    cur_root = _norm_root(item.get("rootFolderPath") or "")
+    cur_path = (item.get("path") or "").rstrip("/")
+    target_root = _norm_root(cfg.root_folder)
+    in_anime_root = cur_root == target_root
+
+    drift_types: list[str] = []
+    if any(c.startswith("rootFolder->") for c in changes):
+        drift_types.append("root_folder_drift")
+    if in_anime_root and cur_path and not _path_under_root(cur_path, target_root):
+        drift_types.append("path_root_mismatch")
+        new_p = _rewrite_root_path(item, target_root)
+        if new_p and f"path->{new_p}" not in changes:
+            changes = list(changes) + [f"path->{new_p}"]
+    if any(c.startswith("add_tag=") for c in changes):
+        drift_types.append("missing_anime_tag")
+    if any(c == "seriesType->anime" for c in changes):
+        drift_types.append("series_type_drift")
+    if any(c.startswith("qualityProfile->") for c in changes):
+        drift_types.append("profile_drift")
+
+    if not drift_types:
+        return None
+
+    prof_map = dict(cfg.profile_names)
+    tag_map = dict(cfg.tag_names)
+    cur_qp_id = item.get("qualityProfileId")
+    tgt_qp_id = (updated or item).get("qualityProfileId")
+    cur_tag_ids = [int(t) for t in (item.get("tags") or [])]
+    tgt_tag_ids = [int(t) for t in ((updated or item).get("tags") or [])]
+
+    def _tag_lbl(tid: int) -> str:
+        if tid == cfg.anime_tag_id:
+            return cfg.anime_tag_label
+        return tag_map.get(tid, f"#{tid}")
+
+    target_path = (updated or {}).get("path") or (_rewrite_root_path(item, target_root) if "path_root_mismatch" in drift_types else cur_path)
+    return {
+        "app": app_label.lower(),
+        "id": int(item["id"]),
+        "title": str(item.get("title") or ""),
+        "drift_types": drift_types,
+        "current_root": cur_root or "-",
+        "target_root": (updated or {}).get("rootFolderPath") or cur_root or target_root,
+        "current_path": cur_path or "-",
+        "target_path": target_path or "-",
+        "current_tags": [_tag_lbl(t) for t in cur_tag_ids],
+        "target_tags": [_tag_lbl(t) for t in tgt_tag_ids],
+        "current_profile": prof_map.get(cur_qp_id, f"#{cur_qp_id}") if cur_qp_id is not None else "-",
+        "target_profile": prof_map.get(tgt_qp_id, cfg.anime_profile_name if tgt_qp_id == cfg.anime_profile_id else f"#{tgt_qp_id}") if tgt_qp_id is not None else "-",
+        "changes": list(changes),
+    }
+
+
+def format_audit_diff_table(report: dict[str, Any]) -> str:
+    """Format a dry-run diff table of detected root-folder, tag, and profile drifts."""
+    drifts: list[dict[str, Any]] = list(report.get("drifts") or [])
+    lines: list[str] = [
+        f"=== ARR ANIME ROUTER DRIFT AUDIT (v{report.get('version', VERSION)}) ===",
+        f"Scanned: {report.get('total_scanned', 0)} item(s) "
+        f"[sonarr={report.get('sonarr_scanned', 0)}, radarr={report.get('radarr_scanned', 0)}] | "
+        f"Drifts: {report.get('drift_count', len(drifts))}",
+    ]
+    for warn in report.get("config_warnings") or []:
+        lines.append(f"[warn] {warn}")
+    if not drifts:
+        lines.append("No root-folder, tag, seriesType, or profile drift detected.")
+        return "\n".join(lines)
+
+    headers = ("APP", "ID", "TITLE", "DRIFT", "ROOT / PATH (CUR -> TGT)", "TAGS (CUR -> TGT)", "PROFILE")
+    rows: list[tuple[str, ...]] = []
+    for d in drifts:
+        if d["current_root"] != d["target_root"]:
+            root_diff = f"{d['current_root']} -> {d['target_root']}"
+        elif "path_root_mismatch" in (d.get("drift_types") or []) or d.get("current_path") != d.get("target_path"):
+            root_diff = f"{d['current_path']} -> {d['target_path']}"
+        else:
+            root_diff = f"{d['current_root']} (ok)"
+        cur_t = ",".join(d["current_tags"]) or "-"
+        tgt_t = ",".join(d["target_tags"]) or "-"
+        tag_diff = f"{cur_t} -> {tgt_t}" if cur_t != tgt_t else f"{cur_t} (ok)"
+        prof_diff = (
+            f"{d['current_profile']} -> {d['target_profile']}"
+            if d["current_profile"] != d["target_profile"]
+            else d["current_profile"]
+        )
+        rows.append(
+            (
+                str(d["app"]).upper(),
+                str(d["id"]),
+                str(d["title"])[:28],
+                ",".join(d["drift_types"]),
+                root_diff,
+                tag_diff,
+                prof_diff,
+            )
+        )
+
+    widths = [
+        max(len(headers[i]), max(len(r[i]) for r in rows))
+        for i in range(len(headers))
+    ]
+    fmt = "  ".join(f"{{:{w}}}" for w in widths)
+    sep = "  ".join("-" * w for w in widths)
+    lines.append("")
+    lines.append(fmt.format(*headers))
+    lines.append(sep)
+    for row in rows:
+        lines.append(fmt.format(*row))
+    counts = report.get("counts_by_drift_type") or {}
+    if counts:
+        summary_bits = ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+        lines.append("")
+        lines.append(f"Drift Breakdown: {summary_bits}")
+    return "\n".join(lines)
+
+
 def resolve_target_config(
     client: Any,
     root_folder: str,
@@ -250,8 +415,10 @@ def resolve_target_config(
     anime_tag_label: str,
     auto_detect_japanese: bool = True,
     create_missing_tag: bool = True,
+    allow_missing_tag: bool = False,
 ) -> ArrRoutingTarget:
     """Resolve quality profile and tag IDs from an Arr instance."""
+    warnings: list[str] = []
     root_folders = client.get("/rootfolder")
     if not any(_norm_root(rf.get("path") or "") == _norm_root(root_folder) for rf in root_folders):
         raise RuntimeError(f"Root folder '{root_folder}' not found in {getattr(client, 'base_url', 'Arr')}")
@@ -265,9 +432,17 @@ def resolve_target_config(
     tags = client.get("/tag")
     tag_obj = next((t for t in tags if (t.get("label") or "").lower() == anime_tag_label.lower()), None)
     if not tag_obj:
-        if not create_missing_tag:
+        if create_missing_tag and not allow_missing_tag:
+            tag_obj = client.post("/tag", {"label": anime_tag_label})
+            tags = list(tags) + [tag_obj]
+        elif allow_missing_tag:
+            tag_obj = {"id": -1, "label": anime_tag_label}
+            warnings.append(f"Tag '{anime_tag_label}' does not exist yet in {getattr(client, 'base_url', 'Arr')}")
+        else:
             raise RuntimeError(f"Tag '{anime_tag_label}' not found")
-        tag_obj = client.post("/tag", {"label": anime_tag_label})
+
+    prof_names = tuple((int(q["id"]), str(q.get("name") or f"#{q['id']}")) for q in qps if q.get("id") is not None)
+    tag_names = tuple((int(t["id"]), str(t.get("label") or f"#{t['id']}")) for t in tags if t.get("id") is not None)
 
     return ArrRoutingTarget(
         root_folder=_norm_root(root_folder),
@@ -275,6 +450,11 @@ def resolve_target_config(
         default_profile_id=int(default_qp["id"]) if default_qp else None,
         anime_tag_id=int(tag_obj["id"]),
         auto_detect_japanese=auto_detect_japanese,
+        anime_tag_label=anime_tag_label,
+        anime_profile_name=str(anime_qp.get("name") or anime_profile_name),
+        profile_names=prof_names,
+        tag_names=tag_names,
+        config_warnings=tuple(warnings),
     )
 
 
@@ -289,6 +469,7 @@ class AnimeRouterService:
         radarr_target: ArrRoutingTarget | None = None,
         dry_run: bool = False,
         promote_all: bool = False,
+        quiet: bool = False,
     ) -> None:
         self.sonarr = sonarr_client
         self.sonarr_cfg = sonarr_target
@@ -296,6 +477,7 @@ class AnimeRouterService:
         self.radarr_cfg = radarr_target
         self.dry_run = dry_run
         self.promote_all = promote_all
+        self.quiet = quiet
         self._lock = threading.Lock()
 
     def _apply_update(
@@ -312,12 +494,14 @@ class AnimeRouterService:
         if not updated:
             return {"status": "noop", "app": app_label.lower(), "id": item_id, "title": item.get("title")}
         if self.dry_run:
-            log(f"DRY-RUN {app_label} #{item_id} '{item.get('title')}': {', '.join(changes)}")
+            if not self.quiet:
+                log(f"DRY-RUN {app_label} #{item_id} '{item.get('title')}': {', '.join(changes)}")
             return {"status": "dry_run", "app": app_label.lower(), "id": item_id, "changes": changes}
-        move_files = any(c.startswith("rootFolder->") for c in changes)
+        move_files = any(c.startswith(("rootFolder->", "path->")) for c in changes)
         query = "?moveFiles=true" if move_files else ""
         client.put(f"{endpoint_prefix}/{item_id}{query}", updated)
-        log(f"ROUTED {app_label} #{item_id} '{item.get('title')}': {', '.join(changes)}")
+        if not self.quiet:
+            log(f"ROUTED {app_label} #{item_id} '{item.get('title')}': {', '.join(changes)}")
         return {"status": "updated", "app": app_label.lower(), "id": item_id, "changes": changes}
 
     def route_series_by_id(self, series_id: int) -> dict[str, Any]:
@@ -357,6 +541,50 @@ class AnimeRouterService:
                         summary["radarr_updated"] += 1
         return summary
 
+    def audit_all(self) -> dict[str, Any]:
+        """Strictly read-only root-folder, tag, seriesType, and profile drift scan."""
+        drifts: list[dict[str, Any]] = []
+        counts_by_type: dict[str, int] = {}
+        sonarr_scanned = 0
+        radarr_scanned = 0
+        warnings: list[str] = []
+
+        with self._lock:
+            if self.sonarr and self.sonarr_cfg:
+                warnings.extend(self.sonarr_cfg.config_warnings)
+                for s in self.sonarr.get("/series"):
+                    sonarr_scanned += 1
+                    finding = audit_item_drift(
+                        "Sonarr", s, self.sonarr_cfg, is_series=True, promote_all=self.promote_all
+                    )
+                    if finding:
+                        drifts.append(finding)
+                        for dt_name in finding["drift_types"]:
+                            counts_by_type[dt_name] = counts_by_type.get(dt_name, 0) + 1
+            if self.radarr and self.radarr_cfg:
+                warnings.extend(self.radarr_cfg.config_warnings)
+                for m in self.radarr.get("/movie"):
+                    radarr_scanned += 1
+                    finding = audit_item_drift(
+                        "Radarr", m, self.radarr_cfg, is_series=False, promote_all=self.promote_all
+                    )
+                    if finding:
+                        drifts.append(finding)
+                        for dt_name in finding["drift_types"]:
+                            counts_by_type[dt_name] = counts_by_type.get(dt_name, 0) + 1
+
+        drifts.sort(key=lambda d: (d["app"], d["title"].lower(), d["id"]))
+        return {
+            "version": VERSION,
+            "total_scanned": sonarr_scanned + radarr_scanned,
+            "sonarr_scanned": sonarr_scanned,
+            "radarr_scanned": radarr_scanned,
+            "drift_count": len(drifts),
+            "counts_by_drift_type": counts_by_type,
+            "config_warnings": warnings,
+            "drifts": drifts,
+        }
+
 
 def make_handler(service: AnimeRouterService, webhook_secret: str = "") -> type[BaseHTTPRequestHandler]:
     """Build HTTP request handler class bound to AnimeRouterService."""
@@ -394,32 +622,75 @@ def make_handler(service: AnimeRouterService, webhook_secret: str = "") -> type[
                 return
             try:
                 length = int(self.headers.get("Content-Length") or "0")
+                if length < 0 or length > 1024 * 1024:
+                    self._send_json(400, {"error": "invalid Content-Length"})
+                    return
                 raw = self.rfile.read(length) if length > 0 else b"{}"
                 payload = json.loads(raw.decode("utf-8"))
+                if not isinstance(payload, dict):
+                    self._send_json(400, {"error": "JSON object required"})
+                    return
             except Exception as exc:
                 self._send_json(400, {"error": f"invalid JSON: {exc}"})
                 return
 
-            event = (payload.get("eventType") or "").lower()
+            raw_event = payload.get("eventType")
+            if raw_event is not None and not isinstance(raw_event, str):
+                self._send_json(400, {"error": "eventType must be a string"})
+                return
+            event = (raw_event or "").strip().lower()
             if event == "test":
                 self._send_json(200, {"status": "test_ok"})
                 return
 
+            def _parse_positive_id(raw_id: Any, field_name: str) -> int | None:
+                if raw_id is None:
+                    return None
+                if isinstance(raw_id, bool):
+                    raise ValueError(f"invalid {field_name}; expected positive integer")
+                if isinstance(raw_id, int):
+                    if raw_id > 0:
+                        return raw_id
+                    raise ValueError(f"invalid {field_name}; expected positive integer")
+                if isinstance(raw_id, str):
+                    s = raw_id.strip()
+                    if s.isdigit() and int(s) > 0:
+                        return int(s)
+                raise ValueError(f"invalid {field_name}; expected positive integer")
+
             route = parsed.path.rstrip("/")
             try:
                 if route in ("/webhook/sonarr", "/sonarr"):
-                    sid = (payload.get("series") or {}).get("id")
-                    if not sid:
+                    series_obj = payload.get("series")
+                    if series_obj is not None and not isinstance(series_obj, dict):
+                        self._send_json(400, {"error": "series must be a JSON object"})
+                        return
+                    raw_sid = series_obj.get("id") if isinstance(series_obj, dict) else None
+                    try:
+                        sid = _parse_positive_id(raw_sid, "series.id")
+                    except ValueError as exc:
+                        self._send_json(400, {"error": str(exc)})
+                        return
+                    if sid is None:
                         self._send_json(200, {"status": "ignored", "reason": "no series.id"})
                         return
-                    res = service.route_series_by_id(int(sid))
+                    res = service.route_series_by_id(sid)
                     self._send_json(200, res)
                 elif route in ("/webhook/radarr", "/radarr"):
-                    mid = (payload.get("movie") or {}).get("id")
-                    if not mid:
+                    movie_obj = payload.get("movie")
+                    if movie_obj is not None and not isinstance(movie_obj, dict):
+                        self._send_json(400, {"error": "movie must be a JSON object"})
+                        return
+                    raw_mid = movie_obj.get("id") if isinstance(movie_obj, dict) else None
+                    try:
+                        mid = _parse_positive_id(raw_mid, "movie.id")
+                    except ValueError as exc:
+                        self._send_json(400, {"error": str(exc)})
+                        return
+                    if mid is None:
                         self._send_json(200, {"status": "ignored", "reason": "no movie.id"})
                         return
-                    res = service.route_movie_by_id(int(mid))
+                    res = service.route_movie_by_id(mid)
                     self._send_json(200, res)
                 else:
                     self._send_json(404, {"error": "unknown webhook endpoint"})
@@ -435,6 +706,7 @@ def make_handler(service: AnimeRouterService, webhook_secret: str = "") -> type[
 
 def build_service_from_args(args: argparse.Namespace) -> AnimeRouterService:
     """Initialize Arr clients and resolved targets from CLI args & environment."""
+    read_only = bool(getattr(args, "audit", False) or getattr(args, "dry_run", False))
     sonarr_client = None
     sonarr_cfg = None
     if args.sonarr_root:
@@ -447,6 +719,8 @@ def build_service_from_args(args: argparse.Namespace) -> AnimeRouterService:
             default_profile_name=args.default_profile,
             anime_tag_label=args.anime_tag,
             auto_detect_japanese=not args.no_auto_detect,
+            create_missing_tag=not read_only,
+            allow_missing_tag=read_only,
         )
 
     radarr_client = None
@@ -461,6 +735,8 @@ def build_service_from_args(args: argparse.Namespace) -> AnimeRouterService:
             default_profile_name=args.default_profile,
             anime_tag_label=args.anime_tag,
             auto_detect_japanese=not args.no_auto_detect,
+            create_missing_tag=not read_only,
+            allow_missing_tag=read_only,
         )
 
     if not sonarr_client and not radarr_client:
@@ -471,15 +747,17 @@ def build_service_from_args(args: argparse.Namespace) -> AnimeRouterService:
         sonarr_target=sonarr_cfg,
         radarr_client=radarr_client,
         radarr_target=radarr_cfg,
-        dry_run=args.dry_run,
+        dry_run=bool(args.dry_run or getattr(args, "audit", False)),
         promote_all=args.promote_existing,
+        quiet=bool(getattr(args, "json_output", False)),
     )
 
 
-def main() -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Auto-route Sonarr & Radarr anime additions to dedicated root folders, tags, and profiles."
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     parser.add_argument("--sonarr-url", default=os.environ.get("SONARR_URL", DEFAULT_SONARR_URL))
     parser.add_argument("--sonarr-api-key", default=None)
     parser.add_argument("--sonarr-config-xml", default=None)
@@ -496,21 +774,46 @@ def main() -> int:
     parser.add_argument("--anime-tag", default=os.environ.get("ARR_ANIME_TAG", "anime"))
     parser.add_argument("--no-auto-detect", action="store_true", help="Only route items with Anime profile, tag, or seriesType.")
     parser.add_argument("--promote-existing", action="store_true", help="Promote existing items in anime folders to the Anime profile.")
+    parser.add_argument("--audit", action="store_true", help="Run strictly read-only root-folder & tag drift audit with dry-run diff table.")
+    parser.add_argument("--fail-on-drift", action="store_true", help="With --audit, exit with status 1 if any drift is detected.")
+    parser.add_argument("--json", dest="json_output", action="store_true", help="Emit JSON output for --audit or --sync.")
     parser.add_argument("--sync", action="store_true", help="Run one-shot reconciliation across all Sonarr/Radarr items.")
     parser.add_argument("--serve", action="store_true", help="Run HTTP webhook listener for Sonarr/Radarr OnAdded events.")
     parser.add_argument("--host", default=os.environ.get("ARR_ROUTER_HOST", "127.0.0.1"))
-    parser.add_argument("--port", type=int, default=int(os.environ.get("ARR_ROUTER_PORT", "8991")))
+    parser.add_argument("--port", type=int, default=_env_int("ARR_ROUTER_PORT", 8991, min_val=1))
     parser.add_argument("--webhook-secret", default=os.environ.get("ARR_WEBHOOK_SECRET", ""))
     parser.add_argument("--dry-run", action="store_true", help="Log planned changes without mutating Sonarr or Radarr.")
-    args = parser.parse_args()
+    return parser
 
-    if not args.sync and not args.serve:
-        parser.error("Specify --sync, --serve, or both.")
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if not args.audit and not args.sync and not args.serve:
+        parser.error("Specify --audit (read-only), or --sync / --serve (or both --sync and --serve).")
+    if args.audit and (args.sync or args.serve):
+        parser.error("--audit is strictly read-only and cannot be combined with --sync or --serve.")
+    if args.serve and not (1 <= args.port <= 65535):
+        parser.error(f"Invalid --port={args.port}; must be between 1 and 65535.")
 
     service = build_service_from_args(args)
+    if args.audit:
+        report = service.audit_all()
+        if args.json_output:
+            print(json.dumps(report, indent=2), flush=True)
+        else:
+            print(format_audit_diff_table(report), flush=True)
+        if args.fail_on_drift and report["drift_count"] > 0:
+            return 1
+        return 0
+
     if args.sync:
         summary = service.sync_all()
-        log(f"Sync complete: sonarr_updated={summary['sonarr_updated']}, radarr_updated={summary['radarr_updated']}")
+        if args.json_output:
+            print(json.dumps({"version": VERSION, "dry_run": bool(args.dry_run), **summary}, indent=2), flush=True)
+        else:
+            log(f"Sync complete: sonarr_updated={summary['sonarr_updated']}, radarr_updated={summary['radarr_updated']}")
 
     if args.serve:
         server = ThreadingHTTPServer((args.host, args.port), make_handler(service, args.webhook_secret))
